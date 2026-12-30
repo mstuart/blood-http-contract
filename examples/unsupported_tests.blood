@@ -1,0 +1,14 @@
+namespace examples
+
+test "reject an assertion the checker cannot enforce" {
+    let spec = r#"{
+        "openapi":"3.1.0",
+        "info":{"title":"Count","version":"1"},
+        "paths":{"/count":{"get":{"responses":{
+            "200":{"description":"Total","content":{"application/json":{"schema":{
+                "type":"integer","minimum":0
+            }}}}
+        }}}}
+    }"#
+    assert (try httpcontract.Contract.parse(spec)) is .Err(.UnsupportedSchema)
+}

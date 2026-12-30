@@ -1,0 +1,186 @@
+namespace httpcontract
+
+priv fn with_reply(reply: str, version: str = "3.1.0") -> Contract fails { Error } {
+    let doc = r#"{"openapi":""#
+    doc.push(version)
+    doc.push(r#"","paths":{"/":{"get":{"responses":{"200":"#)
+    doc.push(reply)
+    doc.push("}}}}}")
+    Contract.parse(doc)?
+}
+
+priv fn with_schema(schema: str, version: str = "3.1.0") -> Contract fails { Error } {
+    let reply = r#"{"description":"response","content":{"application/json":{"schema":"#
+    reply.push(schema)
+    reply.push("}}}")
+    with_reply(reply, version)?
+}
+
+test "malformed or empty contracts do not report empty coverage" {
+    for spec in ["", "x", "null", "{}", r#"{"openapi":"3.0.3","paths":{}}"#,
+        r#"{"openapi":"3.0.3","paths":{"/a":{"get":{"responses":{}}}}}"#,
+        r#"{"openapi":"3.0.3","paths":{"/a":{"get":{"responses":{"200":{}}}}}}"#,
+        r#"{"openapi":"3.0.3","paths":{"/a":{"get":{"responses":{"2xx":{"description":"x"}}}}}}"#] {
+        assert (try Contract.parse(spec)) is .Err(.InvalidDocument)
+    }
+}
+
+test "recognize numeric 3.0 and 3.1 patch versions only" {
+    for version in ["", "3", "2.0.0", "3.0", "3.1.", "3.1.x", "3.2.0"] {
+        assert (try with_reply(r#"{"description":"empty"}"#, version)) is .Err(.UnsupportedVersion)
+    }
+}
+
+test "invalid paths and embedded placeholders fail before matching" {
+    for path in ["x", "/x?y", "/a#b", "/a/{x}/{x}", "/books/{id}.json", "/{}", "/{x", "/x}"] {
+        let doc = r#"{"openapi":"3.0.3","paths":{""#
+        doc.push(path)
+        doc.push(r#"": {"get":{"responses":{"200":{"description":"ok"}}}}}}"#)
+        assert (try Contract.parse(doc)) is .Err(.UnsupportedPath)
+    }
+}
+
+test "reject response references headers links wildcards and non-JSON schemas" {
+    for reply in [
+        r##"{"$ref":"#/components/responses/ok"}"##,
+        r#"{"description":"x","headers":{}}"#,
+        r#"{"description":"x","links":{}}"#,
+        r#"{"description":"x","content":{"text/*":{}}}"#,
+        r#"{"description":"x","content":{"application/json; charset=utf-8":{}}}"#,
+    ] {
+        assert (try with_reply(reply)) is .Err(.UnsupportedResponse)
+    }
+    let text = r#"{"description":"x","content":{"text/plain":{"schema":{"type":"string"}}}}"#
+    assert (try with_reply(text)) is .Err(.UnsupportedSchema)
+}
+
+test "all schemas are checked even when an operation is never exercised" {
+    for schema in [
+        "true", "{}", r##"{"$ref":"#/components/schemas/User"}"##,
+        r#"{"type":"string","format":"email"}"#, r#"{"type":"string","pattern":"."}"#,
+        r#"{"type":"number","minimum":0}"#, r#"{"type":["string","null"]}"#,
+        r#"{"type":"object","properties":{"child":{"type":"integer","enum":[1,2]}}}"#,
+        r#"{"type":"object","additionalProperties":{"type":"string"}}"#,
+        r#"{"type":"array"}"#, r#"{"type":"array","items":{"oneOf":[]}}"#,
+    ] {
+        assert (try with_schema(schema)) is .Err(.UnsupportedSchema)
+    }
+}
+
+test "reject duplicate keys in specs, required fields, media names and response objects" {
+    let duplicate = r#"{"type":"object","required":["a","a"]}"#
+    assert (try with_schema(duplicate)) is .Err(.DuplicateKey)
+    assert (try with_schema(r#"{"type":"object","type":"string"}"#)) is .Err(.DuplicateKey)
+    let fields = r#"{"description":"x","content":{"application/JSON":{},"application/json":{}}}"#
+    assert (try with_reply(fields)) is .Err(.DuplicateKey)
+    let c = with_schema(r#"{"type":"object"}"#)?
+    assert (try c.check("GET", "/", 200, "application/json", r#"{"a":0,"\u0061":1}"#)) is .Err(.DuplicateKey)
+}
+
+test "JSON media without a schema still requires complete valid JSON" {
+    let c = with_reply(r#"{"description":"x","content":{"application/problem+json":{},"text/plain":{}}}"#)?
+    c.check("GET", "/", 200, "Application/Problem+JSON", "null")?
+    c.check("GET", "/", 200, "text/plain", "not json")?
+    assert (try c.check("GET", "/", 200, "application/problem+json", "null x")) is .Err(.InvalidJson { at: 5 })
+    assert (try c.check("GET", "/", 200, "application/json", "{}")) is .Err(.MediaType)
+    assert (try c.check("GET", "/", 200, "text/plain; charset=utf-8", "x")) is .Err(.MediaType)
+}
+
+test "integer checks use exact decimal arithmetic for fractions and exponents" {
+    let c = with_schema(r#"{"type":"integer"}"#)?
+    for number in ["1", "1.0", "-0.000", "1.5e1", "100e-2", "0.01e+2", "9007199254740993", "1e9999999999999999999999", "0e-999999999999999999999"] {
+        c.check("GET", "/", 200, "application/json", number)?
+    }
+    for number in ["1.2", "1e-1", "12.50E-1", "-1.01", "9007199254740993.1", "1e-999999999999999999999"] {
+        assert (try c.check("GET", "/", 200, "application/json", number)) is .Err(.WrongType { depth: 0 })
+    }
+}
+
+test "nullable follows the declared dialect" {
+    let schema = r#"{"type":"boolean","nullable":true}"#
+    let c = with_schema(schema, "3.0.3")?
+    c.check("GET", "/", 200, "application/json", "true")?
+    c.check("GET", "/", 200, "application/json", "null")?
+    assert (try with_schema(schema)) is .Err(.UnsupportedSchema)
+    let n = with_schema(r#"{"type":"null"}"#)?
+    n.check("GET", "/", 200, "application/json", "null")?
+    assert (try n.check("GET", "/", 200, "application/json", "false")) is .Err(.WrongType { depth: 0 })
+    assert (try with_schema(r#"{"type":"null"}"#, "3.0.3")) is .Err(.UnsupportedSchema)
+}
+
+test "required tests presence while property type checks the value" {
+    let c = with_schema(r#"{"type":"object","required":["id"],"properties":{"name":{"type":"string"}}}"#)?
+    c.check("GET", "/", 200, "application/json", r#"{"id":null,"other":2}"#)?
+    assert (try c.check("GET", "/", 200, "application/json", r#"{"name":"A"}"#)) is .Err(.MissingRequired { depth: 0 })
+    assert (try c.check("GET", "/", 200, "application/json", r#"{"id":1,"name":null}"#)) is .Err(.WrongType { depth: 1 })
+}
+
+test "limits apply before parsing or mutating coverage" {
+    let c = with_reply(r#"{"description":"x","content":{"text/plain":{}}}"#)?
+    let raw = std.text.repeat("x", 1048576)
+    c.check("GET", "/", 200, "text/plain", raw)?
+    c.reset()
+    raw.push("x")
+    assert (try Contract.parse(raw)) is .Err(.Limit)
+    assert (try c.check("GET", "/", 200, "text/plain", raw)) is .Err(.Limit)
+    assert (try c.check("GET", raw, 200, "text/plain", "")) is .Err(.Limit)
+    assert (try c.check("GET", "/", 200, raw, "")) is .Err(.Limit)
+    assert (try c.check(raw, "/", 200, "text/plain", "")) is .Err(.Limit)
+    assert c.coverage().covered_responses == 0
+}
+
+priv fn generated_paths(count: u64, codes: u64) -> str {
+    let spec = r#"{"openapi":"3.1.0","paths":{"#
+    for i in 0..count {
+        if i != 0 { spec.push(",") }
+        spec.push("\"/p$i\":")
+        spec.push(r#"{"get":{"responses":{"#)
+        for j in 0..codes {
+            if j != 0 { spec.push(",") }
+            let code = 200 + j
+            spec.push("\"$code\":")
+            spec.push(r#"{"description":"ok"}"#)
+        }
+        spec.push("}}}")
+    }
+    spec.push("}}")
+    spec
+}
+
+test "operation and response limits are independent and inclusive" {
+    let c = Contract.parse(generated_paths(256, 4))?
+    assert c.coverage().responses == 1024
+    assert c.coverage().operations == 256
+    assert (try Contract.parse(generated_paths(257, 1))) is .Err(.Limit)
+    assert (try Contract.parse(generated_paths(205, 5))) is .Err(.Limit)
+}
+
+test "object width and required-name count have independent limits" {
+    let c = with_schema(r#"{"type":"object"}"#)?
+    let body = "{"
+    let schema = r#"{"type":"object","required":["#
+    for i in 0..513 {
+        if i != 0 { body.push(","); schema.push(",") }
+        body.push("\"$i\":0")
+        schema.push("\"$i\"")
+    }
+    body.push("}")
+    schema.push("]}")
+    assert (try c.check("GET", "/", 200, "application/json", body)) is .Err(.Limit)
+    assert (try with_schema(schema)) is .Err(.Limit)
+}
+
+test "excessive JSON nesting fails on either side of the contract" {
+    let raw = std.text.repeat("[", 70)
+    raw.push(std.text.repeat("]", 70))
+    assert (try Contract.parse(raw)) is .Err(.InvalidDocument)
+    let c = with_reply(r#"{"description":"ok","content":{"application/json":{}}}"#)?
+    assert (try c.check("GET", "/", 200, "application/json", raw)) is .Err(.InvalidJson { .. })
+}
+
+test "a malformed percent escape fails instead of reaching a template" {
+    let c = Contract.parse(CATALOG)?
+    for target in ["/books/%", "/books/%2", "/books/%ZZ", "/books/1?field=%X1"] {
+        assert (try c.check("GET", target, 404, "", "")) is .Err(.InvalidTarget)
+    }
+}

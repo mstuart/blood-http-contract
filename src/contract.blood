@@ -1,0 +1,212 @@
+namespace httpcontract
+
+/// Errors contain classifications and positions, never payloads or URLs.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Limit
+    InvalidDocument
+    UnsupportedVersion
+    UnsupportedPath
+    UnsupportedResponse
+    UnsupportedSchema
+    DuplicateKey
+    InvalidTarget
+    UnknownPath
+    AmbiguousPath
+    MethodNotAllowed
+    InvalidStatus
+    UndeclaredStatus
+    MediaType
+    UnexpectedBody
+    InvalidJson { at: u64 }
+    WrongType { depth: u64 }
+    MissingRequired { depth: u64 }
+    ExtraProperty { depth: u64 }
+}
+
+/// A response declaration in the original document.
+@derive(Eq, Show)
+pub struct Case {
+    pub method: str
+    pub path: str
+    pub status: str
+}
+
+/// A response counts once, even if several requests exercised it.
+@derive(Copy, Eq, Show)
+pub struct Coverage {
+    pub operations: u64
+    pub covered_operations: u64
+    pub responses: u64
+    pub covered_responses: u64
+}
+
+priv struct Media {
+    priv name: str
+    priv schema: Option<std.json.Value> = .None
+}
+
+priv struct Reply {
+    priv status: str
+    priv media: Vec<Media> = []
+    priv seen: bool = false
+}
+
+priv struct Operation {
+    priv path: str
+    priv parts: Vec<str>
+    priv method: str
+    priv responses: Vec<Reply>
+}
+
+/// A parsed response contract and the cases covered by successful checks.
+pub struct Contract {
+    priv operations: Vec<Operation> = []
+}
+
+/// Snapshot the number of operations and response declarations exercised.
+pub fn Contract.coverage(c: Contract) -> Coverage {
+    let result = Coverage {
+        operations: c.operations.len(), covered_operations: 0, responses: 0, covered_responses: 0,
+    }
+    for op in c.operations {
+        let covered = false
+        result.responses += op.responses.len()
+        for reply in op.responses {
+            if reply.seen {
+                covered = true
+                result.covered_responses += 1
+            }
+        }
+        if covered { result.covered_operations += 1 }
+    }
+    result
+}
+
+/// Return each untested response in document order.
+pub fn Contract.uncovered(c: Contract) -> Vec<Case> {
+    let out: Vec<Case> = []
+    for op in c.operations {
+        for reply in op.responses {
+            if !reply.seen {
+                out.push(Case { method: op.method.clone(), path: op.path.clone(), status: reply.status.clone() })
+            }
+        }
+    }
+    move out
+}
+
+/// Clear coverage while keeping all parsed declarations.
+pub fn Contract.reset(mut c: Contract) {
+    for i in 0..c.operations.len() {
+        for j in 0..c.operations[i].responses.len() {
+            c.operations[i].responses[j].seen = false
+        }
+    }
+}
+
+priv fn matches(parts: [str], target: [str]) -> bool {
+    if parts.len() != target.len() { return false }
+    for i in 0..parts.len() {
+        if parts[i].starts_with("{") {
+            if target[i].is_empty() { return false }
+        } else if parts[i] != target[i] { return false }
+    }
+    true
+}
+
+// Keep escapes opaque. An encoded slash belongs to the current segment.
+priv fn valid_path_bytes(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b <= 32 || b == 127 || b == '\\' || b == '#' { return false }
+        if b == '%' && (raw.len() - i < 3 || !std.text.is_ascii_hexdigit(raw[i + 1]) ||
+            !std.text.is_ascii_hexdigit(raw[i + 2])) { return false }
+    }
+    true
+}
+
+// Resolve the path before considering methods. A literal path must not
+// fall through to a competing template when the method is absent.
+priv fn route(c: Contract, method: str, target: str) -> u64 fails { Error } {
+    if target.len() > 4096 || method.len() > 16 { fail .Limit }
+    if !target.starts_with("/") || !valid_path_bytes(target) { fail .InvalidTarget }
+    let end = target.find("?") ?? target.len()
+    let path = target[..end].clone()
+    if path.contains("{") || path.contains("}") { fail .InvalidTarget }
+    let pieces = path.split("/")
+    let chosen = ""
+    let ambiguous = false
+    for op in c.operations {
+        if path == op.path {
+            chosen = op.path.clone()
+            ambiguous = false
+            break
+        }
+        if matches(op.parts.view_of(), pieces.view_of()) {
+            if chosen.is_empty() { chosen = op.path.clone() }
+            else if chosen != op.path { ambiguous = true }
+        }
+    }
+    if ambiguous { fail .AmbiguousPath }
+    if chosen.is_empty() { fail .UnknownPath }
+    for i in 0..c.operations.len() {
+        if c.operations[i].path == chosen && c.operations[i].method == method { return i }
+    }
+    fail .MethodNotAllowed
+}
+
+priv fn select_reply(op: Operation, status: u16) -> u64 fails { Error } {
+    if status < 100 || status > 599 { fail .InvalidStatus }
+    let exact = "$status"
+    let range = exact[..1].clone()
+    range.push("XX")
+    let group: Option<u64> = .None
+    let fallback: Option<u64> = .None
+    for i in 0..op.responses.len() {
+        let key = op.responses[i].status
+        if key == exact { return i }
+        if key == range { group = .Some(i) }
+        if key == "default" { fallback = .Some(i) }
+    }
+    if group is .Some(i) { return i }
+    if fallback is .Some(i) { return i }
+    fail .UndeclaredStatus
+}
+
+/// Check one buffered response. Supply the uppercase method, origin-form
+/// request target, numeric status and media type without header parameters.
+/// HEAD, 1xx, 204, 205 and 304 require an empty body regardless of schema.
+/// Only a successful check updates coverage.
+pub fn Contract.check(
+    mut c: Contract, method: str, target: str, status: u16, media_type: str, body: [u8],
+) fails { Error } {
+    if body.len() > 1048576 || media_type.len() > 255 { fail .Limit }
+    let i = route(c, method, target)?
+    let j = select_reply(c.operations[i], status)?
+    if method == "HEAD" || status < 200 || status == 204 || status == 205 || status == 304 {
+        if body.len() != 0 { fail .UnexpectedBody }
+    } else {
+        check_body(c.operations[i].responses[j], media_type, body)?
+    }
+    c.operations[i].responses[j].seen = true
+}
+
+priv fn check_body(reply: Reply, media_type: str, body: [u8]) fails { Error } {
+    if reply.media.is_empty() {
+        if body.len() != 0 { fail .UnexpectedBody }
+        return
+    }
+    for media in reply.media {
+        if !media.name.eq_ignore_ascii_case(media_type) { continue }
+        if is_json(media.name) {
+            let value = try { std.json.decode_value_bytes(body, 64)? } catch {
+                err => fail Error.InvalidJson { at: err.offset() },
+            }
+            unique_keys(value)?
+            if media.schema is .Some(schema) { check_value(schema, value, 0)? }
+        }
+        return
+    }
+    fail .MediaType
+}

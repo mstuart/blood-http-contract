@@ -1,0 +1,21 @@
+namespace examples
+
+test "track status classes and fallback responses separately" {
+    let api = httpcontract.Contract.parse(r#"{
+        "openapi":"3.0.3",
+        "info":{"title":"Cache","version":"1"},
+        "paths":{"/purge":{"post":{"responses":{
+            "default":{"description":"Other"},
+            "2XX":{"description":"Accepted"},
+            "204":{"description":"Done"}
+        }}}}
+    }"#)?
+    api.check("POST", "/purge", 204, "", "")?
+    api.check("POST", "/purge", 202, "", "")?
+    api.check("POST", "/purge", 202, "", "")?
+    assert api.coverage().covered_operations == 1
+    assert api.coverage().covered_responses == 2
+    assert api.uncovered()[0].status == "default"
+    api.reset()
+    assert api.coverage().covered_responses == 0
+}

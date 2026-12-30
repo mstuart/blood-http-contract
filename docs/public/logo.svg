@@ -1,0 +1,12 @@
+<svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+  <title>Blood HTTP Contract</title>
+  <rect fill="#80355c" height="32" rx="8" width="32" />
+  <path
+    d="M8 6h12l5 5v15H8zM9 16h5m4 3 2 2 4-5M9 21h4"
+    fill="none"
+    stroke="#fff"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    stroke-width="2"
+  />
+</svg>

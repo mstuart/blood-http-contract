@@ -1,0 +1,24 @@
+namespace examples
+
+test "check a book by ID" {
+    let spec = r#"{
+        "openapi":"3.1.0",
+        "info":{"title":"Books","version":"1"},
+        "paths":{"/books/{id}":{
+            "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+            "get":{"responses":{
+                "200":{"description":"Book","content":{"application/json":{"schema":{
+                    "type":"object","required":["title"],
+                    "properties":{"title":{"type":"string"}}
+                }}}},
+                "404":{"description":"Missing"}
+            }}
+        }}
+    }"#
+    let api = httpcontract.Contract.parse(spec)?
+    api.check("GET", "/books/7", 200, "application/json", r#"{"title":"Dune"}"#)?
+    assert api.coverage().covered_responses == 1
+    assert api.uncovered()[0].status == "404"
+    api.check("GET", "/books/8", 404, "", "")?
+    assert api.uncovered().is_empty()
+}

@@ -1,0 +1,103 @@
+namespace httpcontract
+
+priv fn validate_schema(schema: std.json.Value, v31: bool) fails { Error } {
+    let .Object { keys, values } = schema else { fail .UnsupportedSchema }
+    let .Some(tag) = schema.get_view("type") else { fail .UnsupportedSchema }
+    let .Str { value: kind } = tag else { fail .UnsupportedSchema }
+    if kind != "object" && kind != "array" && kind != "integer" && kind != "number" &&
+        kind != "string" && kind != "boolean" && !(v31 && kind == "null") {
+        fail .UnsupportedSchema
+    }
+    if kind == "array" && schema.get_view("items") is .None { fail .UnsupportedSchema }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key == "type" || key == "title" || key == "description" || key == "example" ||
+            key == "examples" || key == "default" || key == "deprecated" || key.starts_with("x-") {
+            continue
+        }
+        let attr = values.get(i)
+        if key == "nullable" && !v31 && attr.is_bool() { continue }
+        if kind == "array" && key == "items" { validate_schema(attr, v31)?; continue }
+        if kind != "object" { fail .UnsupportedSchema }
+        if key == "properties" {
+            let .Object { values: children, .. } = attr else { fail .InvalidDocument }
+            for j in 0..children.len() { validate_schema(children.get(j), v31)? }
+        } else if key == "required" {
+            let .List { items } = attr else { fail .InvalidDocument }
+            if items.len() > 512 { fail .Limit }
+            let names = Set.new<str>()
+            for j in 0..items.len() {
+                let .Str { value } = items.get(j) else { fail .InvalidDocument }
+                if !names.insert(value.clone()) { fail .DuplicateKey }
+            }
+        } else if key != "additionalProperties" || !attr.is_bool() {
+            fail .UnsupportedSchema
+        }
+    }
+}
+
+// A parsed decimal is integral when moving the point by its exponent
+// leaves only zeros to its right. Do not round the value through f64.
+priv fn integral(text: str) -> bool {
+    let raw: [u8] = text
+    let trailing = 0u64
+    let fraction = 0u64
+    let point = false
+    let nonzero = false
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == 'e' || b == 'E' { break }
+        if b == '-' { continue }
+        if b == '.' { point = true; continue }
+        if point { fraction += 1 }
+        if b == '0' { trailing += 1 } else { nonzero = true; trailing = 0 }
+    }
+    if !nonzero { return true }
+    let negative = i < raw.len() && raw[i] == '-'
+    if i < raw.len() && (raw[i] == '+' || negative) { i += 1 }
+    let exponent = 0u64
+    while i < raw.len() && exponent <= raw.len() {
+        exponent = exponent * 10 + (raw[i].to_u64() - 48)
+        i += 1
+    }
+    if negative { trailing >= fraction + exponent } else { trailing + exponent >= fraction }
+}
+
+priv fn check_object(schema: std.json.Value, value: std.json.Value, depth: u64) fails { Error } {
+    let .Object { keys, values } = value else { fail .WrongType { depth } }
+    if schema.get_view("required") is .Some(required) && required is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value: name } && value.get_view(name) is .None {
+                fail .MissingRequired { depth }
+            }
+        }
+    }
+    let strict = schema.get_view("additionalProperties") is .Some(flag) && flag.as_bool() == .Some(false)
+    for i in 0..keys.len() {
+        if schema.get_view("properties") is .Some(props) && props.get_view(keys.get(i)) is .Some(child) {
+            check_value(child, values.get(i), depth + 1)?
+        } else if strict { fail .ExtraProperty { depth } }
+    }
+}
+
+priv fn check_value(schema: std.json.Value, value: std.json.Value, depth: u64) fails { Error } {
+    let .Some(tag) = schema.get_view("type") else { fail .UnsupportedSchema }
+    let .Str { value: kind } = tag else { fail .UnsupportedSchema }
+    if value.is_null() {
+        if kind == "null" { return }
+        if schema.get_view("nullable") is .Some(flag) && flag.as_bool() == .Some(true) { return }
+    }
+    if kind == "object" { check_object(schema, value, depth)?; return }
+    if kind == "array" && value is .List { items } {
+        let .Some(child) = schema.get_view("items") else { fail .UnsupportedSchema }
+        for i in 0..items.len() { check_value(child, items.get(i), depth + 1)? }
+        return
+    }
+    if kind == "integer" && value is .Number { value: n } && integral(n.text) { return }
+    if kind == "number" && value.is_number() { return }
+    if kind == "string" && value.is_str() { return }
+    if kind == "boolean" && value.is_bool() { return }
+    fail .WrongType { depth }
+}

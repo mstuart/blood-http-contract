@@ -1,0 +1,142 @@
+namespace httpcontract
+
+priv const CATALOG: str = r#"{
+    "openapi": "3.1.0",
+    "info": {"title":"Catalog","version":"1"},
+    "paths": {
+        "/books/{id}": {
+            "parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string"}}],
+            "get": {"responses":{
+                "default": {"description":"other"},
+                "2XX": {"description":"success","content":{"text/plain":{}}},
+                "200": {"description":"book","content":{"application/json":{"schema":{
+                    "type":"object","required":["id"],"additionalProperties":false,
+                    "properties":{"id":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}}
+                }}}}
+            }},
+            "delete": {"responses":{"204":{"description":"deleted"}}}
+        },
+        "/books/latest": {"get":{"responses":{"200":{"description":"latest"}}}}
+    }
+}"#
+
+test "exact code class and default are selected by specificity" {
+    let c = Contract.parse(CATALOG)?
+    c.check("GET", "/books/2?include=tags", 200, "Application/JSON", r#"{"id":2,"tags":["sf"]}"#)?
+    c.check("GET", "/books/2", 201, "text/plain", "created")?
+    c.check("GET", "/books/2", 400, "", "")?
+    assert (try c.check("GET", "/books/2", 200, "text/plain", "other")) is .Err(.MediaType)
+    assert (try c.check("GET", "/books/2", 201, "", "")) is .Err(.MediaType)
+    assert c.coverage() == Coverage { operations: 3, covered_operations: 1, responses: 5, covered_responses: 3 }
+}
+
+test "HEAD requires an empty body even with a declared JSON schema" {
+    let c = Contract.parse(r#"{"openapi":"3.1.0","paths":{"/":{"head":{"responses":{
+        "200":{"description":"metadata","content":{"application/json":{"schema":{"type":"object"}}}}
+    }}}}}"#)?
+    assert (try c.check("HEAD", "/", 200, "application/json", "{}")) is .Err(.UnexpectedBody)
+    assert (try c.check("HEAD", "/", 204, "", "")) is .Err(.UndeclaredStatus)
+    assert c.coverage().covered_responses == 0
+    c.check("HEAD", "/", 200, "application/json", "")?
+    c.check("HEAD", "/", 200, "", "")?
+    assert c.coverage().covered_responses == 1
+}
+
+test "bodyless statuses override class and default content rules" {
+    let c = Contract.parse(r#"{"openapi":"3.1.0","paths":{"/":{"get":{"responses":{
+        "2XX":{"description":"success","content":{"application/json":{}}},
+        "default":{"description":"other","content":{"application/json":{}}}
+    }}}}}"#)?
+    let statuses = [100u16, 101, 103, 199, 204, 205, 304]
+    for status in statuses {
+        assert (try c.check("GET", "/", status, "application/json", "{}")) is .Err(.UnexpectedBody)
+    }
+    assert (try c.check("GET", "/", 206, "", "")) is .Err(.MediaType)
+    assert (try c.check("GET", "/", 302, "application/json", "")) is .Err(.InvalidJson { .. })
+    assert c.coverage().covered_responses == 0
+    for status in statuses {
+        c.check("GET", "/", status, "", "")?
+    }
+    assert c.coverage().covered_responses == 2
+}
+
+test "literal path outranks template before method selection" {
+    let c = Contract.parse(CATALOG)?
+    c.check("GET", "/books/latest", 200, "", "")?
+    assert (try c.check("DELETE", "/books/latest?x", 204, "", "")) is .Err(.MethodNotAllowed)
+    assert (try c.check("get", "/books/latest", 200, "", "")) is .Err(.MethodNotAllowed)
+    assert (try c.check("GET", "/books/latest", 500, "", "")) is .Err(.UndeclaredStatus)
+    c.check("DELETE", "/books/2", 204, "", "")?
+    assert c.coverage().covered_operations == 2
+}
+
+test "empty segments do not bind and encoded slashes remain literal" {
+    let c = Contract.parse(CATALOG)?
+    for target in ["/books/", "/books", "/books/2/", "/books/x/y", "/Books/2"] {
+        assert (try c.check("GET", target, 404, "", "")) is .Err(.UnknownPath)
+    }
+    c.check("GET", "/books/x%2Fy", 404, "", "")?
+    assert c.coverage().covered_responses == 1
+}
+
+test "absolute URLs, fragments and whitespace are not origin-form targets" {
+    let c = Contract.parse(CATALOG)?
+    for target in ["", "books/1", "https://a.test/books/1", "/books/1#part", "/books/x y", "/books/{id}", "/books/x\ny"] {
+        assert (try c.check("GET", target, 404, "", "")) is .Err(.InvalidTarget)
+    }
+}
+
+test "invalid status cannot match default" {
+    let c = Contract.parse(CATALOG)?
+    assert (try c.check("GET", "/books/1", 99, "", "")) is .Err(.InvalidStatus)
+    assert (try c.check("GET", "/books/1", 600, "", "")) is .Err(.InvalidStatus)
+    assert (try c.check("DELETE", "/books/1", 200, "", "")) is .Err(.UndeclaredStatus)
+    assert (try c.check("DELETE", "/books/1", 204, "", "x")) is .Err(.UnexpectedBody)
+    assert c.coverage().covered_responses == 0
+}
+
+test "only successful checks count once and reset leaves the document available" {
+    let c = Contract.parse(CATALOG)?
+    assert (try c.check("GET", "/books/1", 200, "application/json", "{}")) is .Err(.MissingRequired { depth: 0 })
+    assert c.coverage().covered_operations == 0
+    c.check("GET", "/books/1", 404, "", "")?
+    c.check("GET", "/books/2", 500, "", "")?
+    let remaining = c.uncovered()
+    assert remaining.len() == 4
+    assert remaining[0] == Case { method: "GET", path: "/books/{id}", status: "2XX" }
+    assert remaining[3] == Case { method: "GET", path: "/books/latest", status: "200" }
+    c.reset()
+    assert remaining.len() == 4
+    assert c.uncovered().len() == 5
+    assert c.coverage().covered_operations == 0
+    c.check("GET", "/books/2", 500, "", "")?
+    assert c.coverage().covered_responses == 1
+}
+
+test "competing templates never depend on document order" {
+    let c = Contract.parse(r#"{"openapi":"3.0.3","paths":{
+        "/{name}/latest":{"get":{"responses":{"200":{"description":"one"}}}},
+        "/books/{id}":{"get":{"responses":{"200":{"description":"two"}}}}
+    }}"#)?
+    assert (try c.check("GET", "/books/latest", 200, "", "")) is .Err(.AmbiguousPath)
+    c.check("GET", "/books/1", 200, "", "")?
+}
+
+test "same template with different variable names fails before any requests" {
+    let doc = r#"{"openapi":"3.0.3","paths":{
+        "/books/{name}":{"get":{"responses":{"200":{"description":"one"}}}},
+        "/books/{id}":{"post":{"responses":{"200":{"description":"two"}}}}
+    }}"#
+    assert (try Contract.parse(doc)) is .Err(.AmbiguousPath)
+}
+
+test "JSON schema validates nested array items and rejects unexpected properties" {
+    let c = Contract.parse(CATALOG)?
+    let bad = r#"{"id":1,"tags":["ok",null]}"#
+    assert (try c.check("GET", "/books/1", 200, "application/json", bad)) is .Err(.WrongType { depth: 2 })
+    let extra = r#"{"id":1,"name":"Dune"}"#
+    assert (try c.check("GET", "/books/1", 200, "application/json", extra)) is .Err(.ExtraProperty { depth: 0 })
+    let wrong = r#"{"id":"1"}"#
+    assert (try c.check("GET", "/books/1", 200, "application/json", wrong)) is .Err(.WrongType { depth: 1 })
+    assert c.coverage().covered_responses == 0
+}

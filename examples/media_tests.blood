@@ -1,0 +1,18 @@
+namespace examples
+
+test "distinguish media types within one response" {
+    let api = httpcontract.Contract.parse(r#"{
+        "openapi":"3.0.3",
+        "info":{"title":"Prices","version":"1"},
+        "paths":{"/prices":{"get":{"responses":{
+            "200":{"description":"Export","content":{
+                "text/csv":{},
+                "application/json":{"schema":{"type":"array","items":{"type":"number"}}}
+            }}
+        }}}}
+    }"#)?
+    api.check("GET", "/prices?format=csv", 200, "text/csv", "2,5")?
+    api.check("GET", "/prices", 200, "application/json", "[2,5]")?
+    assert api.coverage().covered_responses == 1
+    assert (try api.check("GET", "/prices", 200, "text/plain", "2,5")) is .Err(.MediaType)
+}

@@ -1,0 +1,17 @@
+namespace examples
+
+test "reject a mismatched array item without marking the response covered" {
+    let api = httpcontract.Contract.parse(r#"{
+        "openapi":"3.1.0",
+        "info":{"title":"Stock","version":"1"},
+        "paths":{"/counts":{"get":{"responses":{
+            "200":{"description":"Counts","content":{"application/json":{"schema":{
+                "type":"array","items":{"type":"integer"}
+            }}}}
+        }}}}
+    }"#)?
+    let result = try api.check("GET", "/counts", 200, "application/json", r#"[1,"2"]"#)
+    assert result is .Err(.WrongType { depth: 1 })
+    assert api.coverage().covered_responses == 0
+    api.check("GET", "/counts", 200, "application/json", "[1,2]")?
+}

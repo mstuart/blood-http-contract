@@ -1,0 +1,175 @@
+namespace httpcontract
+
+// The standard JSON value preserves repeated keys. Reject them before any
+// lookup so escaped spellings cannot shadow another operation or assertion.
+priv fn unique_keys(value: std.json.Value) fails { Error } {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() > 512 { fail .Limit }
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                if !seen.insert(keys.get(i).clone()) { fail .DuplicateKey }
+                unique_keys(values.get(i))?
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() { unique_keys(items.get(i))? }
+        },
+        _ => (),
+    }
+}
+
+priv fn valid_method(name: str) -> bool {
+    name == "get" || name == "put" || name == "post" || name == "delete" ||
+        name == "options" || name == "head" || name == "patch" || name == "trace"
+}
+
+priv fn digits(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b < '0' || b > '9' { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn valid_status(s: str) -> bool {
+    s == "default" || (s.len() == 3 && s.byte(0) >= '1' && s.byte(0) <= '5' &&
+        (s.ends_with("XX") || digits(s)))
+}
+
+priv fn is_json(name: str) -> bool {
+    name == "application/json" || name.ends_with("+json")
+}
+
+priv fn concrete_media(name: str) -> bool {
+    if name.len() > 255 { return false }
+    let slash = false
+    let raw: [u8] = name
+    for b in raw {
+        if b == '/' {
+            if slash { return false }
+            slash = true
+        } else if !std.text.is_ascii_alnum(b) && std.bytes.find_byte_opt("!#$&^_.+-", b) is .None {
+            return false
+        }
+    }
+    slash && !name.starts_with("/") && !name.ends_with("/")
+}
+
+priv fn read_media(content: std.json.Value, v31: bool) -> Vec<Media> fails { Error } {
+    let .Object { keys, values } = content else { fail .InvalidDocument }
+    let seen = Set.new<str>()
+    let media: Vec<Media> = []
+    for i in 0..keys.len() {
+        let name = std.text.ascii_lower_str(keys.get(i))
+        if !concrete_media(name) { fail .UnsupportedResponse }
+        if !seen.insert(name.clone()) { fail .DuplicateKey }
+        let .Object { keys: fields, values: data } = values.get(i) else { fail .InvalidDocument }
+        let entry = Media { name: move name }
+        for j in 0..fields.len() {
+            let key = fields.get(j)
+            if key == "example" || key == "examples" || key.starts_with("x-") { continue }
+            if key != "schema" { fail .UnsupportedResponse }
+            if !is_json(entry.name) { fail .UnsupportedSchema }
+            validate_schema(data.get(j), v31)?
+            entry.schema = .Some(data.get(j).clone())
+        }
+        media.push(move entry)
+    }
+    move media
+}
+
+priv fn responses(operation: std.json.Value, v31: bool, mut total: u64) -> Vec<Reply> fails { Error } {
+    let .Object { keys: names, .. } = operation else { fail .InvalidDocument }
+    for i in 0..names.len() {
+        let field = names.get(i)
+        if field == "responses" || field == "parameters" || field == "requestBody" ||
+            field == "description" || field == "summary" || field == "operationId" ||
+            field == "tags" || field == "deprecated" || field == "security" ||
+            field == "servers" || field == "externalDocs" || field.starts_with("x-") { continue }
+        fail .UnsupportedResponse
+    }
+    let .Some(entries) = operation.get_view("responses") else { fail .InvalidDocument }
+    let .Object { keys, values } = entries else { fail .InvalidDocument }
+    let out: Vec<Reply> = []
+    for i in 0..keys.len() {
+        let code = keys.get(i)
+        if code.starts_with("x-") { continue }
+        if !valid_status(code) { fail .InvalidDocument }
+        if total == 1024 { fail .Limit }
+        total += 1
+        let reply = Reply { status: code.clone() }
+        let .Object { keys: fields, values: data } = values.get(i) else { fail .InvalidDocument }
+        let described = false
+        for j in 0..fields.len() {
+            let key = fields.get(j)
+            if key == "description" { described = data.get(j).is_str() }
+            else if key == "content" { reply.media = read_media(data.get(j), v31)? }
+            else if !key.starts_with("x-") { fail .UnsupportedResponse }
+        }
+        if !described { fail .InvalidDocument }
+        out.push(move reply)
+    }
+    if out.is_empty() { fail .InvalidDocument }
+    move out
+}
+
+priv fn path_shape(path: str, parts: [str]) -> str fails { Error } {
+    if !path.starts_with("/") || path.contains("?") || !valid_path_bytes(path) { fail .UnsupportedPath }
+    let shape = ""
+    let names = Set.new<str>()
+    for part in parts {
+        shape.push("/")
+        if part.contains("{") || part.contains("}") {
+            if part.len() < 3 || !part.starts_with("{") || !part.ends_with("}") { fail .UnsupportedPath }
+            let name = part[1..part.len()-1]
+            if name.contains("{") || name.contains("}") || !names.insert(name.clone()) { fail .UnsupportedPath }
+            shape.push("{}")
+        } else { shape.push(part) }
+    }
+    shape
+}
+
+/// Parse a JSON OpenAPI document. Reject unsupported response assertions
+/// up front, even for operations that the test never calls.
+pub fn Contract.parse(spec: str) -> Contract fails { Error } {
+    if spec.len() > 1048576 { fail .Limit }
+    let root = try { std.json.decode_value_bytes(spec, 64)? } catch { _ => fail Error.InvalidDocument }
+    unique_keys(root)?
+    let .Some(version) = root.get_view("openapi") else { fail .InvalidDocument }
+    let .Str { value } = version else { fail .InvalidDocument }
+    let v31 = value.starts_with("3.1.")
+    if (!v31 && !value.starts_with("3.0.")) || !digits(value[4..]) { fail .UnsupportedVersion }
+    if root.get_view("jsonSchemaDialect") is .Some(_) || root.get_view("webhooks") is .Some(_) {
+        fail .UnsupportedResponse
+    }
+    let .Some(paths) = root.get_view("paths") else { fail .InvalidDocument }
+    let .Object { keys, values } = paths else { fail .InvalidDocument }
+    let contract = Contract {}
+    let patterns = Set.new<str>()
+    let total = 0u64
+    for i in 0..keys.len() {
+        let path = keys.get(i).clone()
+        if path.starts_with("x-") { continue }
+        if path.len() > 4096 { fail .Limit }
+        let parts = path.split("/")
+        if !patterns.insert(path_shape(path, parts.view_of())?) { fail .AmbiguousPath }
+        let .Object { keys: fields, values: ops } = values.get(i) else { fail .InvalidDocument }
+        let before = contract.operations.len()
+        for j in 0..fields.len() {
+            let key = fields.get(j).clone()
+            if key == "parameters" || key == "description" || key == "summary" ||
+                key == "servers" || key.starts_with("x-") { continue }
+            if !valid_method(key) { fail .UnsupportedPath }
+            if contract.operations.len() == 256 { fail .Limit }
+            let replies = responses(ops.get(j), v31, mut total)?
+            contract.operations.push(Operation {
+                method: std.text.ascii_upper_str(key), path: path.clone(), parts: parts.clone(),
+                responses: move replies,
+            })
+        }
+        if before == contract.operations.len() { fail .InvalidDocument }
+    }
+    if contract.operations.is_empty() { fail .InvalidDocument }
+    move contract
+}
