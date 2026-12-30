@@ -1,0 +1,16 @@
+namespace examples
+
+test "check the stock count" {
+    let api = httpcontract.Contract.parse(r#"{
+        "openapi":"3.1.0",
+        "info":{"title":"Stock","version":"1"},
+        "paths":{"/stock":{"get":{"responses":{
+            "200":{"description":"Count","content":{
+                "application/json":{"schema":{"type":"integer"}}
+            }},
+            "404":{"description":"Missing"}
+        }}}}
+    }"#)?
+    api.check("GET", "/stock", 200, "application/json", "7")?
+    assert api.uncovered()[0].status == "404"
+}

@@ -1,45 +1,32 @@
 # Get started
 
-Check HTTP responses against a supported subset of OpenAPI in Blood tests and track endpoint coverage.
-
-<!-- download -->
-
-## Verify your checkout
-
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a supported C compiler. Extract the source archive and run these commands in the library directory.
-
-```sh
-blood pkg fetch
-blood check --frozen
-blood test --engine native --frozen
-bash scripts/check-examples.sh
-```
-
-The script uses a temporary application and a fresh package cache. Allow Git access to fetch any dependencies. The examples use local fixtures.
+Check both responses declared for `GET /books/{id}`. A successful lookup must return a JSON object with a string title. A missing book must return a 404 with an empty body.
 
 ## Install in a test project
 
-Use a Git checkout of the library. For a source archive, create a local revision in the extracted directory first.
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. The first install needs GitHub access. The checker uses only the standard library.
 
-```sh
-git init -b main
-git add -- src package.blood package.lock LICENSE
-git commit -m "Import blood-http-contract 0.1.0"
+For a new project, run `git init` in an empty directory and save this file as `package.blood`. Skip this step if you have a package.
+
+```text
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: []
+}
 ```
 
-From the root of your Blood project, set `lib` to the absolute checkout path. Use a path without spaces in the file URL.
+From your package root, add `httpcontract` as a test dependency.
 
 ```sh
-lib=/absolute/path/to/blood-http-contract
-blood pkg add "file://$lib" --name=httpcontract --rev="$(git -C "$lib" rev-parse HEAD)"
-blood check --frozen
+blood pkg add https://github.com/mstuart/blood-http-contract.git --name=httpcontract --rev=20847e9b0eec2e4af8ba72717ff7b8a36c208a60 --test
 ```
 
-For a shared project, choose a Git URL and commit every build machine can fetch. Commit `package.blood` and `package.lock` together.
+The `--test` flag puts the package in `test_deps`. Commit `package.blood` and `package.lock` together.
 
 ## Check a book response
 
-Save this test as `books_tests.blood` in your package's source directory. Replace `examples` with your package name.
+Save `books_tests.blood` beside the example manifest. In an existing package, use its source directory and namespace.
 
 ```blood
 namespace examples
@@ -68,6 +55,44 @@ test "check a book by ID" {
 }
 ```
 
-Run `blood test --engine native --frozen`. After the first check, the operation has coverage but the 404 response still needs a test. The second check covers that declaration with an empty body.
+Run these commands from the package root.
 
-Read the [guide](guide.md) for more examples and the [API reference](api.md) for signatures.
+```sh
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Both targets match the same operation. After the 200 response passes, the only remaining declaration is `404`. The second check covers it.
+
+Try removing `title` from the response body while leaving the schema unchanged. The first check fails with `.MissingRequired` at depth 0 because the root object lacks a required key. Restore the title to make the test pass again.
+
+See the [contract guide](guide.md) for status classes, the supported schema subset, and coverage. The [API reference](api.md) lists the error variants.
+
+## Run all examples
+
+You can run the [example project](https://github.com/mstuart/blood-http-contract/tree/main/examples) with its own `package.blood`. Extract the example ZIP into an empty directory and run these commands there. Git needs access to GitHub for the first install.
+
+<!-- examples -->
+
+```sh
+git init -q
+blood pkg lock
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Expect `passed=6` and `failed=0`. Once the dependencies are cached, rerun the tests with `blood test --engine native --frozen --offline`.
+
+## Verify your checkout
+
+To test a change to the library, download and extract the source archive. Run the following commands from the library root.
+
+<!-- download -->
+
+```sh
+blood check --frozen --offline
+blood test --engine native --frozen --offline
+bash scripts/check-examples.sh
+```
+
+The script runs the examples against a snapshot of your working sources in a separate project.

@@ -1,14 +1,87 @@
 # blood-http-contract
 
-Check HTTP responses against an OpenAPI document in Blood tests. Parse the contract once, pass each response to `check`, and call `uncovered()` to see which response declarations still need a test.
+[![Blood checks](https://github.com/mstuart/blood-http-contract/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/mstuart/blood-http-contract/actions/workflows/check.yml)
 
-The `httpcontract` package accepts a subset of OpenAPI 3.0.x and 3.1.x JSON. It checks the response for a method and path. Your test supplies the response bytes and handles HTTP, request validation, and authentication. The package has no dependencies and requests no capabilities.
+Check a response against an OpenAPI document and see which status codes your Blood tests still need to cover. Pass the method, request target, status, media type, and body bytes directly. No server or HTTP client is required.
 
-[Get started](docs/pages/start.md) · [Contract guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](examples/)
+[Install](#install-in-a-test-project) · [Get started](docs/pages/start.md) · [Contract guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](#run-all-examples)
+
+```blood
+namespace examples
+
+test "check the stock count" {
+    let api = httpcontract.Contract.parse(r#"{
+        "openapi":"3.1.0",
+        "info":{"title":"Stock","version":"1"},
+        "paths":{"/stock":{"get":{"responses":{
+            "200":{"description":"Count","content":{
+                "application/json":{"schema":{"type":"integer"}}
+            }},
+            "404":{"description":"Missing"}
+        }}}}
+    }"#)?
+    api.check("GET", "/stock", 200, "application/json", "7")?
+    assert api.uncovered()[0].status == "404"
+}
+```
+
+The JSON number `7` satisfies the integer schema. The operation now counts as covered, but its 404 response still needs a test. A JSON string containing the same digit would fail with `.WrongType`.
+
+## Install in a test project
+
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. The checker has no package dependencies and requests no capabilities.
+
+From your package root, add `httpcontract` as a test dependency.
+
+```sh
+blood pkg add https://github.com/mstuart/blood-http-contract.git --name=httpcontract --rev=20847e9b0eec2e4af8ba72717ff7b8a36c208a60 --test
+```
+
+Save the [stock test](examples/stock_tests.blood) as `stock_tests.blood` in your source directory. Change `namespace examples` to your package name. Run the following commands from the package root.
+
+```sh
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Commit `package.blood` and `package.lock` together.
+
+## Match a response
+
+- Use an uppercase method and a target such as `/books/7?lang=en`. The matcher ignores the query and prefers a literal path over a [template](examples/books_tests.blood). Each placeholder matches one nonempty segment.
+- An exact status takes precedence over a [status class or fallback](examples/coverage_tests.blood). If the selected response fails a check, the checker reports that failure without trying a broader declaration.
+- Supply the [media type](examples/media_tests.blood) without parameters. Use an empty body for `HEAD`, 1xx, 204, 205, and 304, and for responses that declare no content.
+
+## Check JSON values
+
+Use this checker with a [supported subset](docs/pages/guide.md#check-json-values) of OpenAPI 3.0.x and 3.1.x JSON. It checks inline JSON types, required keys, object properties, and [array items](examples/schema_tests.blood). It rejects unsupported response constraints such as `$ref`, `minimum`, and `oneOf` during parsing, even for an operation the test never calls.
+
+Use a full validator for general OpenAPI or JSON Schema conformance. This package doesn't parse YAML, resolve external files, or validate request parameters, authentication, or response headers.
+
+## Measure coverage
+
+Reuse the parsed contract across checks. `coverage()` reports counts. `uncovered()` lists untested declarations in document order. A failed check leaves the counts unchanged. To start another run without parsing the document again, call `reset()`.
+
+## Input limits
+
+The document and each body can contain up to 1 MiB apiece. A contract can contain 256 operations and 1,024 response declarations. See [all input limits](docs/pages/guide.md#input-limits) and the [error reference](docs/pages/api.md#error) for the other bounds.
+
+## Run all examples
+
+From the repository root, run the [example project](examples/) with its [pinned dependencies](examples/package.blood). The first run needs GitHub access.
+
+```sh
+cd examples
+blood pkg lock
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Expect `passed=6` and `failed=0`. To test local changes, return to the repository root and run `bash scripts/check-examples.sh`.
 
 ## Verify the package
 
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. Run these commands from the library root.
+To check local changes, run these commands from the library root.
 
 ```sh
 blood check --frozen --offline
@@ -17,105 +90,11 @@ blood test --engine native --frozen --offline
 bash scripts/check-examples.sh
 ```
 
-The script runs the examples in a separate application using local fixtures.
-
-## Install in a test project
-
-Use a Git checkout of the library. For a source archive, create a local revision in the extracted directory first.
-
-```sh
-git init -b main
-git add -- src package.blood package.lock LICENSE
-git commit -m "Import blood-http-contract 0.1.0"
-```
-
-From the root of your Blood project, set `lib` to the absolute checkout path. Use a path without spaces in the file URL.
-
-```sh
-lib=/absolute/path/to/blood-http-contract
-blood pkg add "file://$lib" --name=httpcontract --rev="$(git -C "$lib" rev-parse HEAD)"
-blood check --frozen
-```
-
-For a shared project, choose a Git URL and commit every build machine can fetch. Commit `package.blood` and `package.lock` together.
-
-## Check a book response
-
-Save this [test](examples/books_tests.blood) as `books_tests.blood` in your package's source directory. Replace `examples` with your package name.
-
-```blood
-namespace examples
-
-test "check a book by ID" {
-    let spec = r#"{
-        "openapi":"3.1.0",
-        "info":{"title":"Books","version":"1"},
-        "paths":{"/books/{id}":{
-            "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-            "get":{"responses":{
-                "200":{"description":"Book","content":{"application/json":{"schema":{
-                    "type":"object","required":["title"],
-                    "properties":{"title":{"type":"string"}}
-                }}}},
-                "404":{"description":"Missing"}
-            }}
-        }}
-    }"#
-    let api = httpcontract.Contract.parse(spec)?
-    api.check("GET", "/books/7", 200, "application/json", r#"{"title":"Dune"}"#)?
-    assert api.coverage().covered_responses == 1
-    assert api.uncovered()[0].status == "404"
-    api.check("GET", "/books/8", 404, "", "")?
-    assert api.uncovered().is_empty()
-}
-```
-
-Run `blood test --engine native --frozen`. After the first check, the operation has coverage but the 404 response still needs a test. The second check covers that declaration with an empty body.
-
-## Match a response
-
-`Contract.parse(spec)?` reads JSON text. It requires an `openapi` version with a numeric patch, a nonempty `paths` object, and at least one response with a string `description` for every operation. It rejects duplicate JSON keys. Use a separate OpenAPI validator to check the complete document, including metadata and parameter declarations.
-
-Call `check(method, target, status, media_type, body)?` with an uppercase method, an origin-form target such as `/books/7?lang=en`, a `u16` status, a media type, and a byte slice.
-
-1. Literal paths take precedence over templates, even when the literal path lacks the requested method. A placeholder such as `{id}` occupies one nonempty segment. The matcher ignores the query for routing and preserves escapes such as `%2F`. Ambiguous matches fail.
-2. An exact status wins over a [status class](examples/coverage_tests.blood) such as `2XX`, which wins over `default`. A failed body check never falls back to a less specific declaration.
-3. Pass an empty body for `HEAD` and for statuses `1xx`, `204`, `205`, and `304`. These responses skip media and schema checks even when a status class or `default` declares content. A nonempty body fails with `.UnexpectedBody`.
-4. For other responses, pass the [media type](examples/media_tests.blood) without parameters, such as `application/json`. The comparison ignores ASCII case. An absent or empty `content` map requires an empty body and ignores the media type.
-5. When checking `application/json` or a subtype ending in `+json`, the checker requires valid JSON even without a schema. Other concrete media types support a media check only. A schema on those types fails during parsing.
-
-## Check JSON values
-
-Each [inline schema](examples/schema_tests.blood) needs a single `type`. Supported types include `object`, `array`, `string`, `number`, `integer`, and `boolean`. Version 3.0 supports boolean `nullable`. Version 3.1 supports `type: "null"`.
-
-- Objects support `properties`, `required`, and boolean `additionalProperties`. Extra keys are allowed by default. A required key can hold `null` unless its schema excludes that value.
-- Arrays require an `items` schema. Every element must match.
-- Integer checks use decimal digits and exponents directly. Both `1.0` and `10e-1` are integers.
-
-[Unsupported assertions](examples/unsupported_tests.blood) fail during parsing, even on operations your tests never call. These include response headers and links, wildcard media types, references in paths or response schemas, type unions, formats, ranges, enums, and composition keywords. The checker ignores descriptions, examples, vendor extensions, and request-side declarations. It doesn't resolve components, fetch external documents, or parse YAML.
-
-## Measure coverage
-
-`coverage()` returns `operations`, `covered_operations`, `responses`, and `covered_responses`. A successful check covers one operation and one declared status key. Repeating a check or switching media types for the same declaration leaves the counts unchanged. A failed check leaves coverage intact.
-
-`uncovered()` returns the remaining cases in document order. Each case includes the uppercase `method`, original `path` template, and declared `status` string. Call `reset()` to clear coverage between test runs.
-
-## Input limits
-
-| Input | Maximum |
-| --- | ---: |
-| Document and response body, each | 1,048,576 bytes |
-| Declared path or request target, including query | 4,096 bytes |
-| Method and media type arguments | 16 and 255 bytes, respectively |
-| Operations and response declarations per contract | 256 and 1,024, respectively |
-| JSON nesting depth | 64 |
-| Keys per JSON object or names per required list | 512 |
-
-Excessive JSON depth produces `.InvalidDocument` or `.InvalidJson`. A media declaration over 255 bytes fails with `.UnsupportedResponse`. The other size checks fail with `.Limit`. Schema mismatch depths start at zero for the body root.
+The script tests a snapshot of the working source with a fresh package cache.
 
 ## Build the documentation
 
-Use Node.js 24, npm, and Info-ZIP. From the repository root, run these commands and open [the local site](http://127.0.0.1:4188).
+Use Node.js 24, npm, and Info-ZIP. Run these commands from the repository root.
 
 ```sh
 cd docs
@@ -125,6 +104,8 @@ npx playwright install chromium
 npm test
 npm start
 ```
+
+Open `localhost:4188` in your browser. To use an installed Chromium, set `CHROMIUM_PATH` to its executable and skip the browser installation.
 
 ## License
 
