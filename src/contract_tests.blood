@@ -140,3 +140,18 @@ test "JSON schema validates nested array items and rejects unexpected properties
     assert (try c.check("GET", "/books/1", 200, "application/json", wrong)) is .Err(.WrongType { depth: 1 })
     assert c.coverage().covered_responses == 0
 }
+
+test "resolve and validate return declared cases without changing coverage" {
+    let c = Contract.parse(CATALOG)?
+    let group = c.resolve("GET", "/books/42?tag=x", 201)?
+    assert group == Case { method: "GET", path: "/books/{id}", status: "2XX" }
+    assert c.validate("GET", "/books/42", 201, "text/plain", "ok")? == group
+    assert c.resolve("GET", "/books/42", 501)?.status == "default"
+    assert (try c.validate("GET", "/books/42", 200, "application/json", "{}")) is .Err(.MissingRequired { depth: 0 })
+    assert c.covered().is_empty()
+    c.check("GET", "/books/42", 201, "text/plain", "ok")?
+    c.check("GET", "/books/42", 501, "", "")?
+    assert c.covered()[0].status == "default" && c.covered()[1] == group
+    c.reset()
+    assert c.covered().is_empty()
+}

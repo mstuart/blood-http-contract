@@ -20,6 +20,7 @@ pub enum Error {
     UnexpectedBody
     InvalidJson { at: u64 }
     WrongType { depth: u64 }
+    SizeMismatch { depth: u64 }
     MissingRequired { depth: u64 }
     ExtraProperty { depth: u64 }
 }
@@ -83,18 +84,23 @@ pub fn Contract.coverage(c: Contract) -> Coverage {
     result
 }
 
-/// Return each untested response in document order.
-pub fn Contract.uncovered(c: Contract) -> Vec<Case> {
+priv fn cases(c: Contract, seen: bool) -> Vec<Case> {
     let out: Vec<Case> = []
     for op in c.operations {
         for reply in op.responses {
-            if !reply.seen {
+            if reply.seen == seen {
                 out.push(Case { method: op.method.clone(), path: op.path.clone(), status: reply.status.clone() })
             }
         }
     }
     move out
 }
+
+/// Return each untested response in document order.
+pub fn Contract.uncovered(c: Contract) -> Vec<Case> { cases(c, false) }
+
+/// Return each successfully checked declaration once in document order.
+pub fn Contract.covered(c: Contract) -> Vec<Case> { cases(c, true) }
 
 /// Clear coverage while keeping all parsed declarations.
 pub fn Contract.reset(mut c: Contract) {
@@ -181,6 +187,13 @@ priv fn select_reply(op: Operation, status: u16) -> u64 fails { Error } {
 pub fn Contract.check(
     mut c: Contract, method: str, target: str, status: u16, media_type: str, body: [u8],
 ) fails { Error } {
+    let (i, j) = checked_indices(c, method, target, status, media_type, body)?
+    c.operations[i].responses[j].seen = true
+}
+
+priv fn checked_indices(
+    c: Contract, method: str, target: str, status: u16, media_type: str, body: [u8],
+) -> (u64, u64) fails { Error } {
     if body.len() > 1048576 || media_type.len() > 255 { fail .Limit }
     let i = route(c, method, target)?
     let j = select_reply(c.operations[i], status)?
@@ -189,7 +202,24 @@ pub fn Contract.check(
     } else {
         check_body(c.operations[i].responses[j], media_type, body)?
     }
-    c.operations[i].responses[j].seen = true
+    (i, j)
+}
+
+priv fn declaration(c: Contract, i: u64, j: u64) -> Case {
+    let op = c.operations[i]
+    Case { method: op.method.clone(), path: op.path.clone(), status: op.responses[j].status.clone() }
+}
+
+/// Resolve the matching declaration without checking a body or changing coverage.
+pub fn Contract.resolve(c: Contract, method: str, target: str, status: u16) -> Case fails { Error } {
+    let i = route(c, method, target)?
+    declaration(c, i, select_reply(c.operations[i], status)?)
+}
+
+/// Validate a buffered response without recording coverage.
+pub fn Contract.validate(c: Contract, method: str, target: str, status: u16, media_type: str, body: [u8]) -> Case fails { Error } {
+    let (i, j) = checked_indices(c, method, target, status, media_type, body)?
+    declaration(c, i, j)
 }
 
 priv fn check_body(reply: Reply, media_type: str, body: [u8]) fails { Error } {

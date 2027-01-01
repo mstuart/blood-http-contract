@@ -47,9 +47,13 @@ Each inline schema needs a single `type`. Supported types include `object`, `arr
 
 - Objects support `properties`, `required`, and boolean `additionalProperties`. Extra keys are allowed by default. A required key can hold `null` unless its schema excludes that value.
 - Arrays require an `items` schema. Every element must match.
+- Strings support `minLength` and `maxLength` in decoded Unicode code points. A single emoji can take four UTF-8 bytes and still have length one.
+- Arrays support `minItems` and `maxItems`. Objects support `minProperties` and `maxProperties`, including undeclared keys.
 - Integer checks use decimal digits and exponents directly. Both `1.0` and `10e-1` are integers.
 
-Unsupported assertions fail during parsing, even on operations your tests never call. These include response headers and links, wildcard media types, references in paths or response schemas, type unions, formats, ranges, enums, and composition keywords. The checker ignores descriptions, examples, vendor extensions, and request-side declarations. It also rejects callbacks, webhooks, custom JSON Schema dialects, and response references. Components that aren't referenced do not add checks.
+Size bounds are inclusive unsigned decimal integers that fit in `u64`. Fractional and exponent spellings, bounds on the wrong type and inverted intervals fail with `.UnsupportedSchema`. A response outside an interval fails with `.SizeMismatch` at the depth of that value. Nullable nulls bypass size checks.
+
+Unsupported assertions fail during parsing, even on operations your tests never call. These include response headers and links, wildcard media types, references in paths or response schemas, type unions, formats, numeric ranges, enums, and composition keywords. The checker ignores descriptions, examples, vendor extensions, and request-side declarations. It also rejects callbacks, webhooks, custom JSON Schema dialects, and response references. Components that aren't referenced do not add checks.
 
 ## Reject a mismatched array item without marking the response covered
 
