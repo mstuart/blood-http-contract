@@ -1,5 +1,25 @@
 namespace httpcontract
 
+// This subset accepts bounds written as unsigned decimal integer literals.
+priv fn bound(schema: std.json.Value, key: str) -> Option<u64> fails { Error } {
+    let .Some(attr) = schema.get_view(key) else { return .None }
+    let .Number { value: n } = attr else { fail .UnsupportedSchema }
+    if !digits(n.text) { fail .UnsupportedSchema }
+    try { .Some(std.text.parse_u64(n.text)?) } catch { _ => fail .UnsupportedSchema }
+}
+
+priv fn bounds(schema: std.json.Value, low: str, high: str) -> (u64, u64) fails { Error } {
+    let minimum = bound(schema, low)? ?? 0u64
+    let maximum = bound(schema, high)? ?? std.u64.MAX
+    if minimum > maximum { fail .UnsupportedSchema }
+    (minimum, maximum)
+}
+
+priv fn check_size(schema: std.json.Value, low: str, high: str, count: u64, depth: u64) fails { Error } {
+    let (minimum, maximum) = bounds(schema, low, high)?
+    if count < minimum || count > maximum { fail .SizeMismatch { depth } }
+}
+
 priv fn validate_schema(schema: std.json.Value, v31: bool) fails { Error } {
     let .Object { keys, values } = schema else { fail .UnsupportedSchema }
     let .Some(tag) = schema.get_view("type") else { fail .UnsupportedSchema }
@@ -13,6 +33,18 @@ priv fn validate_schema(schema: std.json.Value, v31: bool) fails { Error } {
         let key = keys.get(i)
         if key == "type" || key == "title" || key == "description" || key == "example" ||
             key == "examples" || key == "default" || key == "deprecated" || key.starts_with("x-") {
+            continue
+        }
+        if kind == "string" && (key == "minLength" || key == "maxLength") {
+            let _ = bounds(schema, "minLength", "maxLength")?
+            continue
+        }
+        if kind == "array" && (key == "minItems" || key == "maxItems") {
+            let _ = bounds(schema, "minItems", "maxItems")?
+            continue
+        }
+        if kind == "object" && (key == "minProperties" || key == "maxProperties") {
+            let _ = bounds(schema, "minProperties", "maxProperties")?
             continue
         }
         let attr = values.get(i)
@@ -67,6 +99,7 @@ priv fn integral(text: str) -> bool {
 
 priv fn check_object(schema: std.json.Value, value: std.json.Value, depth: u64) fails { Error } {
     let .Object { keys, values } = value else { fail .WrongType { depth } }
+    check_size(schema, "minProperties", "maxProperties", keys.len(), depth)?
     if schema.get_view("required") is .Some(required) && required is .List { items } {
         for i in 0..items.len() {
             if items.get(i) is .Str { value: name } && value.get_view(name) is .None {
@@ -91,13 +124,19 @@ priv fn check_value(schema: std.json.Value, value: std.json.Value, depth: u64) f
     }
     if kind == "object" { check_object(schema, value, depth)?; return }
     if kind == "array" && value is .List { items } {
+        check_size(schema, "minItems", "maxItems", items.len(), depth)?
         let .Some(child) = schema.get_view("items") else { fail .UnsupportedSchema }
         for i in 0..items.len() { check_value(child, items.get(i), depth + 1)? }
         return
     }
     if kind == "integer" && value is .Number { value: n } && integral(n.text) { return }
     if kind == "number" && value.is_number() { return }
-    if kind == "string" && value.is_str() { return }
+    if kind == "string" && value is .Str { value: text } {
+        if schema.get_view("minLength").is_some() || schema.get_view("maxLength").is_some() {
+            check_size(schema, "minLength", "maxLength", text.char_count(), depth)?
+        }
+        return
+    }
     if kind == "boolean" && value.is_bool() { return }
     fail .WrongType { depth }
 }

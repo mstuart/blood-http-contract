@@ -8,6 +8,30 @@ The document and response body each have a 1 MiB limit. The contract permits up 
 
 ## Functions and methods
 
+### Contract.covered
+
+Return successfully exercised declarations once each in document order. The result is empty after `reset()`.
+
+```text
+pub fn Contract.covered(c: Contract) -> Vec<Case>
+```
+
+### Contract.resolve
+
+Find the response declaration for a request and status. This returns the path template and declared status key without reading a body or updating coverage.
+
+```text
+pub fn Contract.resolve(c: Contract, method: str, target: str, status: u16) -> Case fails { Error }
+```
+
+### Contract.validate
+
+Check a response and return the matched declaration without changing coverage. Use `check` to record a successful case.
+
+```text
+pub fn Contract.validate(c: Contract, method: str, target: str, status: u16, media_type: str, body: [u8]) -> Case fails { Error }
+```
+
 ### Contract.check
 
 Check one buffered response. Supply the uppercase method, origin-form request target, numeric status and media type without header parameters. A literal path wins over a template. The checker then selects a method, followed by an exact status, class, or `default`. `HEAD`, 1xx, 204, 205, and 304 require an empty body regardless of the declared content. Only a successful check updates coverage.
@@ -109,6 +133,7 @@ pub enum Error {
     UnexpectedBody
     InvalidJson { at: u64 }
     WrongType { depth: u64 }
+    SizeMismatch { depth: u64 }
     MissingRequired { depth: u64 }
     ExtraProperty { depth: u64 }
 }
@@ -120,5 +145,5 @@ pub enum Error {
 - `.AmbiguousPath` fails parsing for indistinguishable templates such as `/items/{id}` and `/items/{name}`. Other overlapping templates fail at check time if both match and neither is literal.
 - `.InvalidStatus` means the status is outside 100 through 599. `.UndeclaredStatus` means no exact, class, or fallback declaration applies.
 - `.MediaType` means no declared type matched. `.UnexpectedBody` indicates bytes where an empty body was required.
-- `.InvalidJson.at` is a zero-based byte offset in the body. `.WrongType` reports the offending value's depth. `.MissingRequired` and `.ExtraProperty` report the containing object's depth. The root is depth zero.
+- `.InvalidJson.at` is a zero-based byte offset in the body. `.WrongType` or `.SizeMismatch` reports the offending value's depth. `.MissingRequired` and `.ExtraProperty` report the containing object's depth. The root is depth zero.
 - `.DuplicateKey` can indicate duplicate decoded JSON keys, repeated names in `required`, or media types that differ only in ASCII case.
